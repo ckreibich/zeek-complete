@@ -226,15 +226,9 @@ class ZeekArgs:
         if self.parsed:
             return True
 
-        try:
-            res = subprocess.run(
-                (self.cmd, "--help"),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=1,
-            )
-        except subprocess.TimeoutExpired:
+        res = self._get_zeek_output("--help")
+
+        if res is None:
             return False
 
         if res.returncode != 0:
@@ -445,18 +439,12 @@ class ZeekArgs:
 
     def _get_zeek_debugstreams(self) -> list[str]:
         """Returns list of the possible options to -B|--debug."""
-        try:
-            # The debug stream help output should always be on stderr,
-            # but use redirection anyway in case we change this to align
-            # with --help & -O help.
-            res = subprocess.run(
-                (self.cmd, "-B", "help"),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=1,
-            )
-        except subprocess.TimeoutExpired:
+        # The debug stream help output should always be on stderr,
+        # but use redirection anyway in case we change this to align
+        # with --help & -O help.
+        res = self._get_zeek_output("-B", "help")
+
+        if res is None:
             return []
 
         if res.returncode != 0:
@@ -477,15 +465,9 @@ class ZeekArgs:
 
     def _get_zeek_optimizations(self) -> list[str]:
         """Returns list of the possible options to -O|--optimize."""
-        try:
-            res = subprocess.run(
-                (self.cmd, "-O", "help"),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=1,
-            )
-        except subprocess.TimeoutExpired:
+        res = self._get_zeek_output("-O", "help")
+
+        if res is None:
             return []
 
         if res.returncode != 0:
@@ -499,6 +481,19 @@ class ZeekArgs:
             opts.append(line.strip().split(maxsplit=1)[0])
 
         return opts
+
+    def _get_zeek_output(self, *args: str) -> subprocess.CompletedProcess[str] | None:
+        """Helper to invoke Zeek to grab its command-line output."""
+        try:
+            return subprocess.run(
+                (self.cmd, *args),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=1,
+            )
+        except subprocess.TimeoutExpired:
+            return None
 
 
 class FileTree:
@@ -653,23 +648,19 @@ event zeek_init() &priority=10000 {
 
         parsed_args: argparse.Namespace = results[0]
         scripts_and_redefs: list[str] = results[1]
-        cmd: list[str] = [self.args.cmd]
+        args: list[str] = []
 
         if parsed_args.bare_mode:
-            cmd.append("-b")
+            args.append("-b")
 
         for script_or_redef in scripts_and_redefs:
-            cmd.append(script_or_redef)
+            args.append(script_or_redef)
 
-        cmd.extend(["-e", self.get_script()])
+        args.extend(["-e", self.get_script()])
 
-        try:
-            # Run Zeek in an auto-deleted tempdir in case it generates files:
-            with tempfile.TemporaryDirectory(prefix="zeek-complete-") as tmpdir:
-                res = subprocess.run(
-                    cmd, cwd=tmpdir, capture_output=True, text=True, timeout=2
-                )
-        except subprocess.TimeoutExpired:
+        res = self._get_zeek_output(*args)
+
+        if res is None:
             return []
 
         if res.returncode != 0:
@@ -743,6 +734,21 @@ event zeek_init() &priority=10000 {
 
         script = re.sub(r"@CONDITIONS@", "&&".join(conditions), self.SCRIPT)
         return re.sub(r"\s+", " ", script)
+
+    def _get_zeek_output(self, *args: str) -> subprocess.CompletedProcess[str] | None:
+        """Helper to invoke Zeek to grab its command-line output."""
+        try:
+            # Run Zeek in an auto-deleted tempdir in case it generates files:
+            with tempfile.TemporaryDirectory(prefix="zeek-complete-") as tmpdir:
+                return subprocess.run(
+                    (self.args.cmd, *args),
+                    cwd=tmpdir,
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+        except subprocess.TimeoutExpired:
+            return None
 
 
 def prefix_filter(
