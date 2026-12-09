@@ -772,7 +772,7 @@ def print_list(lst: list[Any]) -> bool:
     return False
 
 
-def main() -> int:
+def complete() -> int:
     cmd, curr_word, prev_word = (sys.argv + ["", "", ""])[1:4]
     if not cmd:
         # We may not have a current or previous word, but if we don't have a
@@ -854,17 +854,17 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def main() -> int:
     # An off-switch, in case people encounter completion problems.
     if os.getenv("ZEEK_COMPLETE_DISABLE", ""):
-        sys.exit(0)
+        return 0
 
     # Similarly, enable debug logging to stderr when desired:
     if os.getenv("ZEEK_COMPLETE_DEBUG", ""):
         LOG.enable()
 
     try:
-        sys.exit(main())
+        return complete()
     except Exception:
         # Sweep this under the rug unless the user has asked to see backtraces,
         # or we're running with verbose output.
@@ -877,4 +877,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         # Just error out if the user ctrl-c's while we run things.
         pass
-    sys.exit(1)
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
