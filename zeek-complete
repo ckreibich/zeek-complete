@@ -461,7 +461,7 @@ class ZeekArgs:
 
         streams.add("help")  # "help" itself is not shown in the "-B help" output.
 
-        return list(streams)
+        return sorted(streams)
 
     def _get_zeek_optimizations(self) -> list[str]:
         """Returns list of the possible options to -O|--optimize."""
