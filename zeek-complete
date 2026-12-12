@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import enum
-import glob
 import json
 import logging
 import os
@@ -21,7 +20,6 @@ import sys
 import tempfile
 import traceback
 
-from itertools import islice
 from typing import Any
 
 
@@ -100,14 +98,16 @@ class LineContext:
     line, the point offset, and the completion type, so we grab these as
     available as well."""
 
-    def __init__(self, cmd: str, curr_word: str, prev_word: str) -> None:
+    def __init__(
+        self, cmd: str, curr_word: str, prev_word: str, env: dict[str, str]
+    ) -> None:
         self.cmd = cmd  # Normally "zeek"
         self.curr_word = curr_word
         self.prev_word = prev_word
 
-        self.comp_type = CompType(int(os.getenv("COMP_TYPE", "0")))
-        self.line = os.getenv("COMP_LINE", "")
-        self.point = os.getenv("COMP_POINT", "")
+        self.comp_type = CompType(int(env.get("COMP_TYPE", "0")))
+        self.line = env.get("COMP_LINE", "")
+        self.point = env.get("COMP_POINT", "")
 
         # All words on the current line, excluding the command (the first word),
         # excluding the current word if any, but keeping quoted content intact
@@ -498,7 +498,7 @@ class ZeekArgs:
 
 class FileTree:
     """Base class for file path completion. This works just like normal
-    path expansion in your shell, based on a local prefix, and completing the
+    path expansion in your shell, based on a path prefix, and completing the
     exact prefix string you enter. Can optionally focus on Zeek scripts & JS.
     """
 
@@ -510,24 +510,46 @@ class FileTree:
         self.limit = limit
 
     def match(self, prefix: str) -> list[str]:
+        # This works purely with pathlib.Path to simplify mocking, but
+        # complicates the code a bit due to pathlib's pattern of stripping
+        # trailing slashes. Be careful.
+
         res: list[str] = []
-        for path in islice(glob.glob(self.expand_prefix(prefix) + "*"), self.limit):
-            p = pathlib.Path(path)
+        trailing_sep = os.sep if prefix.endswith(os.sep) and prefix != "/" else ""
+        path = self.expand_prefix(prefix)
+
+        if not prefix:
+            # Special case, path just become "." and prefix is empty,
+            # so do nothing.
+            pass
+        elif path.is_absolute():
+            # Anchor at the root and use the rest for globbing.
+            prefix = str(path)[1:] + trailing_sep
+            path = pathlib.Path("/")
+        else:
+            # Anchor at the current directory.
+            prefix = str(path) + trailing_sep
+            path = pathlib.Path(".")  # Note: not cwd(), which is absolute.
+
+        for idx, p in enumerate(path.glob(prefix + "*")):
+            if idx == self.limit:
+                break
             if p.is_dir():
                 # If it's a directory, we end with the separator. That
                 # makes it more natural to continue to expand.
-                res.append(f"{path}{os.sep}")
+                res.append(f"{p}{os.sep}")
                 continue
             if self.zeek_only and p.suffix not in self.ZEEK_SUFFIXES:
                 continue
-            res.append(path + " ")
+            res.append(f"{p} ")
 
         return res
 
-    def expand_prefix(self, prefix: str) -> str:
-        """Apply tile and environment variable expansion on the given file path
-        prefix, and return the result."""
-        return os.path.expandvars(os.path.expanduser(prefix))
+    def expand_prefix(self, prefix: str) -> pathlib.Path:
+        """Apply tilde and environment variable expansion on the given prefix."""
+        prefix = os.path.expanduser(prefix)
+        prefix = os.path.expandvars(prefix)
+        return pathlib.Path(prefix)
 
 
 class ZeekpathScriptTree(FileTree):
@@ -545,9 +567,9 @@ class ZeekpathScriptTree(FileTree):
         try:
             # If the prefix is an absolute path, pathlib-globbing it will raise
             # a NotImplementedError. Be robust:
-            for p in islice(
-                self.path.glob(self.expand_prefix(prefix) + "*"), self.limit
-            ):
+            for idx, p in enumerate(self.path.glob(prefix + "*")):
+                if idx == self.limit:
+                    break
                 # Make path relative to the root of the tree. This ensures we get
                 # paths starting from the entries of ZEEKPATH, not absolute paths.
                 rpath = p.relative_to(self.path)
@@ -772,8 +794,8 @@ def print_list(lst: list[Any]) -> bool:
     return False
 
 
-def complete() -> int:
-    cmd, curr_word, prev_word = (sys.argv + ["", "", ""])[1:4]
+def complete(argv: list[str], env: dict[str, str]) -> int:
+    cmd, curr_word, prev_word = (argv + ["", "", ""])[0:3]
     if not cmd:
         # We may not have a current or previous word, but if we don't have a
         # command, we're likely not invoked via "complete -C". Exit without
@@ -781,11 +803,15 @@ def complete() -> int:
         # whether the script is available.
         return 0
 
-    ctx = LineContext(cmd, curr_word, prev_word)
+    ctx = LineContext(cmd, curr_word, prev_word, env)
     zargs = ZeekArgs(ctx.cmd)
 
     LOG.write(
-        f"context: cmd '{ctx.cmd}', cur '{ctx.curr_word}', prev '{ctx.prev_word}'"
+        f"context: cmd '{ctx.cmd}', "
+        f"cur '{ctx.curr_word}', "
+        f"prev '{ctx.prev_word}', "
+        f"point @ {ctx.point}, "
+        f"type {ctx.comp_type.name}"
     )
 
     # Apply argument completion if we're currently at the start of a
@@ -864,7 +890,7 @@ def main() -> int:
         LOG.enable()
 
     try:
-        return complete()
+        return complete(sys.argv[1:], dict(os.environ.items()))
     except Exception:
         # Sweep this under the rug unless the user has asked to see backtraces,
         # or we're running with verbose output.
