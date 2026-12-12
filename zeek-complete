@@ -66,12 +66,26 @@ class Logger:
         self.logger.addHandler(handler)
         self.logger.setLevel(logging.DEBUG)
 
+    def disable(self) -> None:
+        self.logger = None
+
     def write(self, *msgs: str) -> None:
         if self.logger is not None:
             self.logger.debug("\n".join([msg.strip() for msg in msgs]))
 
 
 LOG = Logger()
+
+
+class CompAttempt(enum.Enum):
+    """An enum to represent the sequence of completions attempted. This allows
+    stopping after certain attempts, during testing."""
+
+    ARGS = enum.auto()
+    PARAMS = enum.auto()
+    SCRIPTS = enum.auto()
+    REDEFS = enum.auto()
+    ALL = enum.auto()
 
 
 class CompType(enum.Enum):
@@ -432,8 +446,9 @@ class ZeekArgs:
             # For a portable way to get network interfaces:
             from psutil import net_if_addrs  # type: ignore
 
-            return net_if_addrs().keys()  # type: ignore
+            return sorted(net_if_addrs().keys())
         except ImportError:
+            LOG.write("psutil module unavailable, not returning interfaces")
             pass
         return []
 
@@ -473,14 +488,14 @@ class ZeekArgs:
         if res.returncode != 0:
             return []
 
-        opts: list[str] = []
+        opts: set[str] = set()
 
         for line in res.stdout.splitlines():
             if not line.startswith("    "):
                 continue
-            opts.append(line.strip().split(maxsplit=1)[0])
+            opts.add(line.strip().split(maxsplit=1)[0])
 
-        return opts
+        return sorted(opts)
 
     def _get_zeek_output(self, *args: str) -> subprocess.CompletedProcess[str] | None:
         """Helper to invoke Zeek to grab its command-line output."""
@@ -731,7 +746,7 @@ event zeek_init() &priority=10000 {
                 else:
                     globals.append(name)
 
-            except ValueError:
+            except (KeyError, ValueError):
                 if os.getenv("ZEEK_COMPLETE_EXCEPTIONS", ""):
                     print(
                         "\n*** zeek-complete failed unexpectedly when parsing Zeek's globals:",
@@ -794,7 +809,9 @@ def print_list(lst: list[Any]) -> bool:
     return False
 
 
-def complete(argv: list[str], env: dict[str, str]) -> int:
+def complete(
+    argv: list[str], env: dict[str, str], stop_after: CompAttempt = CompAttempt.ALL
+) -> int:
     cmd, curr_word, prev_word = (argv + ["", "", ""])[0:3]
     if not cmd:
         # We may not have a current or previous word, but if we don't have a
@@ -806,6 +823,7 @@ def complete(argv: list[str], env: dict[str, str]) -> int:
     ctx = LineContext(cmd, curr_word, prev_word, env)
     zargs = ZeekArgs(ctx.cmd)
 
+    # This output is used in a test case validating logger functionality.
     LOG.write(
         f"context: cmd '{ctx.cmd}', "
         f"cur '{ctx.curr_word}', "
@@ -825,13 +843,16 @@ def complete(argv: list[str], env: dict[str, str]) -> int:
             return 0
         LOG.write("no argument completion resulted")
 
+    if stop_after == CompAttempt.ARGS:
+        return 0
+
     # Next, if the previous word is an argument, and the current isn't, this
     # might be a parameter to the argument, such as a network interface to -i,
     # or a pcap to -r.
     if ctx.prev_word.startswith("-") and (
         not ctx.curr_word or not ctx.curr_word.startswith("-")
     ):
-        LOG.write("attempting argument option completion")
+        LOG.write("attempting argument parameter completion")
         if not zargs.parse_help():
             return 1
         params = zargs.find_arg_param(ctx)
@@ -842,7 +863,10 @@ def complete(argv: list[str], env: dict[str, str]) -> int:
             # do not make sense in this context.
             print_list(params)
             return 0
-        LOG.write("no argument option resulted")
+        LOG.write("no argument parameter resulted")
+
+    if stop_after == CompAttempt.PARAMS:
+        return 0
 
     # If it looks file-like, try script path completion.
     if (
@@ -865,6 +889,9 @@ def complete(argv: list[str], env: dict[str, str]) -> int:
         if print_list(scripts):
             return 0
         LOG.write("no script completion resulted")
+
+    if stop_after == CompAttempt.SCRIPTS:
+        return 0
 
     # And at last, try redefing globals.
     if ctx.curr_word:
