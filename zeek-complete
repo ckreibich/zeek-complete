@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import enum
-import glob
 import json
 import logging
 import os
@@ -21,7 +20,6 @@ import sys
 import tempfile
 import traceback
 
-from itertools import islice
 from typing import Any
 
 
@@ -68,12 +66,26 @@ class Logger:
         self.logger.addHandler(handler)
         self.logger.setLevel(logging.DEBUG)
 
+    def disable(self) -> None:
+        self.logger = None
+
     def write(self, *msgs: str) -> None:
         if self.logger is not None:
             self.logger.debug("\n".join([msg.strip() for msg in msgs]))
 
 
 LOG = Logger()
+
+
+class CompAttempt(enum.Enum):
+    """An enum to represent the sequence of completions attempted. This allows
+    stopping after certain attempts, during testing."""
+
+    ARGS = enum.auto()
+    PARAMS = enum.auto()
+    SCRIPTS = enum.auto()
+    REDEFS = enum.auto()
+    ALL = enum.auto()
 
 
 class CompType(enum.Enum):
@@ -100,14 +112,16 @@ class LineContext:
     line, the point offset, and the completion type, so we grab these as
     available as well."""
 
-    def __init__(self, cmd: str, curr_word: str, prev_word: str) -> None:
+    def __init__(
+        self, cmd: str, curr_word: str, prev_word: str, env: dict[str, str]
+    ) -> None:
         self.cmd = cmd  # Normally "zeek"
         self.curr_word = curr_word
         self.prev_word = prev_word
 
-        self.comp_type = CompType(int(os.getenv("COMP_TYPE", "0")))
-        self.line = os.getenv("COMP_LINE", "")
-        self.point = os.getenv("COMP_POINT", "")
+        self.comp_type = CompType(int(env.get("COMP_TYPE", "0")))
+        self.line = env.get("COMP_LINE", "")
+        self.point = env.get("COMP_POINT", "")
 
         # All words on the current line, excluding the command (the first word),
         # excluding the current word if any, but keeping quoted content intact
@@ -432,8 +446,9 @@ class ZeekArgs:
             # For a portable way to get network interfaces:
             from psutil import net_if_addrs  # type: ignore
 
-            return net_if_addrs().keys()  # type: ignore
+            return sorted(net_if_addrs().keys())
         except ImportError:
+            LOG.write("psutil module unavailable, not returning interfaces")
             pass
         return []
 
@@ -461,7 +476,7 @@ class ZeekArgs:
 
         streams.add("help")  # "help" itself is not shown in the "-B help" output.
 
-        return list(streams)
+        return sorted(streams)
 
     def _get_zeek_optimizations(self) -> list[str]:
         """Returns list of the possible options to -O|--optimize."""
@@ -473,14 +488,14 @@ class ZeekArgs:
         if res.returncode != 0:
             return []
 
-        opts: list[str] = []
+        opts: set[str] = set()
 
         for line in res.stdout.splitlines():
             if not line.startswith("    "):
                 continue
-            opts.append(line.strip().split(maxsplit=1)[0])
+            opts.add(line.strip().split(maxsplit=1)[0])
 
-        return opts
+        return sorted(opts)
 
     def _get_zeek_output(self, *args: str) -> subprocess.CompletedProcess[str] | None:
         """Helper to invoke Zeek to grab its command-line output."""
@@ -498,7 +513,7 @@ class ZeekArgs:
 
 class FileTree:
     """Base class for file path completion. This works just like normal
-    path expansion in your shell, based on a local prefix, and completing the
+    path expansion in your shell, based on a path prefix, and completing the
     exact prefix string you enter. Can optionally focus on Zeek scripts & JS.
     """
 
@@ -510,24 +525,46 @@ class FileTree:
         self.limit = limit
 
     def match(self, prefix: str) -> list[str]:
+        # This works purely with pathlib.Path to simplify mocking, but
+        # complicates the code a bit due to pathlib's pattern of stripping
+        # trailing slashes. Be careful.
+
         res: list[str] = []
-        for path in islice(glob.glob(self.expand_prefix(prefix) + "*"), self.limit):
-            p = pathlib.Path(path)
+        trailing_sep = os.sep if prefix.endswith(os.sep) and prefix != "/" else ""
+        path = self.expand_prefix(prefix)
+
+        if not prefix:
+            # Special case, path just become "." and prefix is empty,
+            # so do nothing.
+            pass
+        elif path.is_absolute():
+            # Anchor at the root and use the rest for globbing.
+            prefix = str(path)[1:] + trailing_sep
+            path = pathlib.Path("/")
+        else:
+            # Anchor at the current directory.
+            prefix = str(path) + trailing_sep
+            path = pathlib.Path(".")  # Note: not cwd(), which is absolute.
+
+        for idx, p in enumerate(path.glob(prefix + "*")):
+            if idx == self.limit:
+                break
             if p.is_dir():
                 # If it's a directory, we end with the separator. That
                 # makes it more natural to continue to expand.
-                res.append(f"{path}{os.sep}")
+                res.append(f"{p}{os.sep}")
                 continue
             if self.zeek_only and p.suffix not in self.ZEEK_SUFFIXES:
                 continue
-            res.append(path + " ")
+            res.append(f"{p} ")
 
         return res
 
-    def expand_prefix(self, prefix: str) -> str:
-        """Apply tile and environment variable expansion on the given file path
-        prefix, and return the result."""
-        return os.path.expandvars(os.path.expanduser(prefix))
+    def expand_prefix(self, prefix: str) -> pathlib.Path:
+        """Apply tilde and environment variable expansion on the given prefix."""
+        prefix = os.path.expanduser(prefix)
+        prefix = os.path.expandvars(prefix)
+        return pathlib.Path(prefix)
 
 
 class ZeekpathScriptTree(FileTree):
@@ -545,9 +582,9 @@ class ZeekpathScriptTree(FileTree):
         try:
             # If the prefix is an absolute path, pathlib-globbing it will raise
             # a NotImplementedError. Be robust:
-            for p in islice(
-                self.path.glob(self.expand_prefix(prefix) + "*"), self.limit
-            ):
+            for idx, p in enumerate(self.path.glob(prefix + "*")):
+                if idx == self.limit:
+                    break
                 # Make path relative to the root of the tree. This ensures we get
                 # paths starting from the entries of ZEEKPATH, not absolute paths.
                 rpath = p.relative_to(self.path)
@@ -709,7 +746,7 @@ event zeek_init() &priority=10000 {
                 else:
                     globals.append(name)
 
-            except ValueError:
+            except (KeyError, ValueError):
                 if os.getenv("ZEEK_COMPLETE_EXCEPTIONS", ""):
                     print(
                         "\n*** zeek-complete failed unexpectedly when parsing Zeek's globals:",
@@ -772,8 +809,10 @@ def print_list(lst: list[Any]) -> bool:
     return False
 
 
-def complete() -> int:
-    cmd, curr_word, prev_word = (sys.argv + ["", "", ""])[1:4]
+def complete(
+    argv: list[str], env: dict[str, str], stop_after: CompAttempt = CompAttempt.ALL
+) -> int:
+    cmd, curr_word, prev_word = (argv + ["", "", ""])[0:3]
     if not cmd:
         # We may not have a current or previous word, but if we don't have a
         # command, we're likely not invoked via "complete -C". Exit without
@@ -781,11 +820,16 @@ def complete() -> int:
         # whether the script is available.
         return 0
 
-    ctx = LineContext(cmd, curr_word, prev_word)
+    ctx = LineContext(cmd, curr_word, prev_word, env)
     zargs = ZeekArgs(ctx.cmd)
 
+    # This output is used in a test case validating logger functionality.
     LOG.write(
-        f"context: cmd '{ctx.cmd}', cur '{ctx.curr_word}', prev '{ctx.prev_word}'"
+        f"context: cmd '{ctx.cmd}', "
+        f"cur '{ctx.curr_word}', "
+        f"prev '{ctx.prev_word}', "
+        f"point @ {ctx.point}, "
+        f"type {ctx.comp_type.name}"
     )
 
     # Apply argument completion if we're currently at the start of a
@@ -799,13 +843,16 @@ def complete() -> int:
             return 0
         LOG.write("no argument completion resulted")
 
+    if stop_after == CompAttempt.ARGS:
+        return 0
+
     # Next, if the previous word is an argument, and the current isn't, this
     # might be a parameter to the argument, such as a network interface to -i,
     # or a pcap to -r.
     if ctx.prev_word.startswith("-") and (
         not ctx.curr_word or not ctx.curr_word.startswith("-")
     ):
-        LOG.write("attempting argument option completion")
+        LOG.write("attempting argument parameter completion")
         if not zargs.parse_help():
             return 1
         params = zargs.find_arg_param(ctx)
@@ -816,7 +863,10 @@ def complete() -> int:
             # do not make sense in this context.
             print_list(params)
             return 0
-        LOG.write("no argument option resulted")
+        LOG.write("no argument parameter resulted")
+
+    if stop_after == CompAttempt.PARAMS:
+        return 0
 
     # If it looks file-like, try script path completion.
     if (
@@ -839,6 +889,9 @@ def complete() -> int:
         if print_list(scripts):
             return 0
         LOG.write("no script completion resulted")
+
+    if stop_after == CompAttempt.SCRIPTS:
+        return 0
 
     # And at last, try redefing globals.
     if ctx.curr_word:
@@ -864,7 +917,7 @@ def main() -> int:
         LOG.enable()
 
     try:
-        return complete()
+        return complete(sys.argv[1:], dict(os.environ.items()))
     except Exception:
         # Sweep this under the rug unless the user has asked to see backtraces,
         # or we're running with verbose output.
