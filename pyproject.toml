@@ -1,0 +1,32 @@
+[build-system]
+requires = [
+    "setuptools",
+]
+
+[project]
+name = "zeek-complete"
+version = "1.0.0"
+description = "Command-line completion for Zeek"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+readme = "README.md"
+requires-python = ">= 3.10"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-cov",
+]
+
+[tool.setuptools]
+script-files = ["zeek-complete"]
+packages = []
+
+[tool.coverage.run]
+include = ["zeek-complete"]
+
+[tool.pytest.ini_options]
+# Tweak pytest behavior:
+# - generate coverage summary (`--cov-report term`)
+# - suppress warnings when no coverage information could be collected
+addopts = "--cov --cov-report term -W ignore::coverage.exceptions.CoverageWarning"
