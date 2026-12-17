@@ -15,6 +15,7 @@ import os
 import pathlib
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -443,13 +444,9 @@ class ZeekArgs:
         empty list.
         """
         try:
-            # For a portable way to get network interfaces:
-            from psutil import net_if_addrs  # type: ignore
-
-            return sorted(net_if_addrs().keys())
-        except ImportError:
-            LOG.write("psutil module unavailable, not returning interfaces")
-            pass
+            return sorted([iface[1] for iface in socket.if_nameindex()])
+        except OSError as err:
+            LOG.write(f"Interface retrieval failed: {err}")
         return []
 
     def _get_zeek_debugstreams(self) -> list[str]:
