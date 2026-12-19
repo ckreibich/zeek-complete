@@ -1,5 +1,7 @@
 # `zeek-complete`: Tab completion for Zeek.
 
+![Completion demo!](demo/zeek-complete.svg)
+
 This is a tab-completion setup for [Zeek](https://github.com/zeek/zeek), for the Bash shell. It simplifies common command-line tasks when working with Zeek, including expansion of:
 
 * command-line arguments in their short and long form,
