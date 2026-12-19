@@ -96,9 +96,8 @@ To add the completion, do two things:
 
 ## Docker image
 
-The `topic/christian/docker` branch features a
-[Dockerfile](https://github.com/ckreibich/zeek-complete/blob/topic/christian/docker/Dockerfile)
-that adds completion to Zeek's standard Docker image.
+The provided [Dockerfile](https://github.com/ckreibich/zeek-complete/blob/main/Dockerfile)
+adds completion to Zeek's standard Docker image.
 
 ## Environment variables
 
@@ -114,7 +113,7 @@ to activate:
 Since any output triggers at completion time, this will look a bit messy. It's
 meant as a development aide.
 
-## Known deficiencies
+## Deficiencies
 
 - Older Bash completion setups can mishandle `::` and `=` in the names names of
   scoped globals and redef assignments, since the shell treats those as word
